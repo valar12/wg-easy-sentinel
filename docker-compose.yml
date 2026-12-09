@@ -21,7 +21,7 @@ services:
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:-15}
       NOTIFICATION_BATCH_SIZE: ${NOTIFICATION_BATCH_SIZE:-5}
       STATE_FILE: ${STATE_FILE:-/app/data/.wg_easy_sentinel_state}
-      LOCK_FILE: ${LOCK_FILE:-/tmp/wg_monitor.lock}
+      LOCK_FILE: ${LOCK_FILE:-}
       TZ: ${TZ:-UTC}
     volumes:
       - ${SENTINEL_DATA_DIR:-/srv/Appdata/wg-easy-sentinel}:/app/data

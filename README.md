@@ -11,6 +11,11 @@ Requires a Linux Docker host, Docker Compose v2, a running wg-easy container, an
 ```sh
 git clone https://github.com/valar12/wg-easy-sentinel.git
 cd wg-easy-sentinel
+```
+
+For the modernization branch, run `git switch modernize-existing` from the checkout before continuing. Once the changes are merged, the default branch includes them.
+
+```sh
 cp .env.example .env
 ```
 
@@ -55,7 +60,7 @@ Copy `.env.example` for the common Compose settings. Additional settings can be 
 | `DRY_RUN` | `false` | Set to `true` to observe without sending or queuing new notifications. |
 | `SENTINEL_DATA_DIR` | `/srv/Appdata/wg-easy-sentinel` | Host directory Compose mounts at `/app/data`. |
 | `STATE_FILE` | `/app/data/.wg_easy_sentinel_state` | Persistent JSON state and pending notifications. |
-| `LOCK_FILE` | `/tmp/wg_monitor.lock` | Prevent overlapping monitor instances. |
+| `LOCK_FILE` | `STATE_FILE` with `.lock` appended | Prevent concurrent updates to the same state file. |
 | `DOCKER_TIMEOUT` | `10` | Maximum duration of each Docker command, in seconds. |
 | `HTTP_CONNECT_TIMEOUT` | `5` | Pushover connection timeout, in seconds. |
 | `HTTP_TIMEOUT` | `15` | Overall duration of a Pushover request, in seconds. |
@@ -64,7 +69,7 @@ Copy `.env.example` for the common Compose settings. Additional settings can be 
 
 Missing credentials are an error unless `DRY_RUN=true`. Use either a direct credential value or its `_FILE` setting. Keep credentials out of Git; `.env` is ignored. For values containing `$`, quote them with single quotes in Compose's `.env` file to avoid interpolation.
 
-State is bound to the configured container and interface. Changing either requires a separate `STATE_FILE` or an intentional migration of the existing state; Sentinel refuses to reuse a file belonging to another scope. Use distinct state and lock files when running multiple monitors. Both paths must be absolute.
+State is bound to the configured container and interface. Changing either requires a separate `STATE_FILE` or an intentional migration of the existing state; Sentinel refuses to reuse a file belonging to another scope. Use distinct state files for independent monitors. Every container using the same state file must also use the same lock file on the shared volume. Both paths must be absolute.
 
 For Docker secrets, mount the files and set the corresponding `_FILE` variables. For example, in `compose.override.yaml`:
 
@@ -101,13 +106,13 @@ Idle peers may become inactive even while their tunnel remains enabled. Pick a t
 
 ## Notification delivery
 
-Pending events survive restarts and failed requests. Transport errors and temporary server failures are retried with backoff during later cycles. Invalid requests or credentials block the affected notification for manual retry; quota failures defer delivery until the reported reset time, or a conservative delay if no reset time is available.
+Pending events survive restarts and failed requests. Transport errors and temporary server failures are retried with backoff during later cycles. Invalid requests or credentials block the affected notification for manual retry. A Pushover quota response pauses delivery for the entire queue until the reported reset time, or for one hour if the response has no valid reset time. Sentinel continues observing peers and queuing transitions during the pause.
 
 Success requires HTTP 200 and Pushover's JSON `status: 1`. This confirms API acceptance, not that a person read the message. Notification timestamps reflect when Sentinel detected the event, including delayed deliveries.
 
 Delivery is **at least once**: a response lost after Pushover accepts a message, or a crash before recording success, can result in a duplicate. Dry run updates observations but leaves existing pending notifications untouched and creates no new ones; transitions observed only in dry run are not replayed later.
 
-To retry blocked notifications after correcting the underlying problem, stop the watcher and run:
+To retry blocked notifications after correcting the underlying problem, stop the watcher, requeue the notifications, and restart with the same Compose files and options you used to deploy. For the default local build:
 
 ```sh
 docker compose stop wg-easy-sentinel
@@ -115,7 +120,19 @@ docker compose run --rm wg-easy-sentinel /app/wg-easy-sentinel.sh --retry-failed
 docker compose up -d wg-easy-sentinel
 ```
 
+For a GHCR deployment, use this sequence. Add any secrets override you used at deployment to the same `-f` list in each command.
+
+```sh
+docker compose -f docker-compose.yml -f compose.ghcr.yaml stop wg-easy-sentinel
+docker compose -f docker-compose.yml -f compose.ghcr.yaml run --rm wg-easy-sentinel --retry-failed
+docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build wg-easy-sentinel
+```
+
+If your local build uses an override such as `compose.override.yaml` for secrets, include it in the `-f` list whenever you specify the Compose files explicitly.
+
 ## Commands and health
+
+Run these commands inside the Sentinel container. To display help from the host, run `docker compose run --rm wg-easy-sentinel --help` with your deployment’s Compose options. Stop the watcher before running a one-off check against the same state.
 
 ```sh
 /app/wg-easy-sentinel.sh --watch         # Poll continuously.

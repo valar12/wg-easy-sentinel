@@ -8,7 +8,7 @@ VPN_NAME=${VPN_NAME:-wg-vpn}
 TIMEOUT_THRESHOLD=${TIMEOUT_THRESHOLD:-180}
 POLL_INTERVAL=${POLL_INTERVAL:-60}
 STATE_FILE=${STATE_FILE:-/app/data/.wg_easy_sentinel_state}
-LOCK_FILE=${LOCK_FILE:-/tmp/wg_monitor.lock}
+LOCK_FILE=${LOCK_FILE:-${STATE_FILE}.lock}
 DOCKER_TIMEOUT=${DOCKER_TIMEOUT:-10}
 HTTP_CONNECT_TIMEOUT=${HTTP_CONNECT_TIMEOUT:-5}
 HTTP_TIMEOUT=${HTTP_TIMEOUT:-15}
@@ -85,6 +85,7 @@ load_state() {
         if .version == 1 and (.peers | type == "object") and (.pending | type == "array")
           and (.last_success | uint)
           and (.next_event_id == null or (.next_event_id | uint))
+          and (.quota_reset == null or (.quota_reset | uint))
           and all(.peers[]; (.active | type == "boolean") and (.last_handshake | uint) and (.name | type == "string"))
           and all(.pending[]; (.id | type == "string") and (.peer | type == "string")
             and (.title | type == "string") and (.message | type == "string")
@@ -248,13 +249,16 @@ deliver_pending() {
       esac
       if [[ $status == 200 ]] && jq -e '.status == 0' "$TEMP_DIR/response" >/dev/null 2>&1; then blocked=true; fi
     fi
-    STATE=$(jq -c --arg id "$id" --argjson attempts "$attempts" --argjson next "$next" --argjson blocked "$blocked" '
-      .pending |= map(if .id == $id then . + {attempts:$attempts,next_attempt:$next,blocked:$blocked} else . end)
+    STATE=$(jq -c --arg id "$id" --arg status "$status" --argjson code "$code" \
+      --argjson attempts "$attempts" --argjson next "$next" --argjson blocked "$blocked" '
+      (.pending |= map(if .id == $id then . + {attempts:$attempts,next_attempt:$next,blocked:$blocked} else . end)) |
+      if $code == 0 and $status == "429" then .quota_reset = $next else . end
     ' <<< "$STATE") || return 1
     save_state || return 1
     # Response bodies can echo identifiers; log only safe status information.
     log warn "Notification retained: HTTP ${status:-000}, curl exit $code, blocked=$blocked."
-  done < <(jq -c '.pending[]' <<< "$STATE")
+    if (( code == 0 )) && [[ $status == 429 ]]; then break; fi
+  done < <(jq -c --argjson now "$now" 'select((.quota_reset // 0) <= $now) | .pending[]' <<< "$STATE")
   count=$(jq '[.pending[] | select(.blocked)] | length' <<< "$STATE")
   if (( count > 0 )); then log warn "$count notification(s) blocked; fix configuration, then use --retry-failed."; failed=1; fi
   (( failed == 0 ))
