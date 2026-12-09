@@ -1,0 +1,30 @@
+services:
+  wg-easy-sentinel:
+    image: wg-easy-sentinel:metrics-local
+    build:
+      target: metrics
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      WG_METRICS_URL: ${WG_METRICS_URL:?Set WG_METRICS_URL to an authenticated /metrics/json endpoint}
+      WG_METRICS_ALLOW_HTTP: ${WG_METRICS_ALLOW_HTTP:-false}
+      WG_METRICS_TOKEN_FILE: /run/secrets/wg_easy_metrics_password
+    volumes: !override
+      - type: bind
+        source: ${SENTINEL_DATA_DIR:?Set SENTINEL_DATA_DIR to a dedicated metrics state directory}
+        target: /app/data
+        bind:
+          create_host_path: false
+    secrets:
+      - wg_easy_metrics_password
+    networks:
+      - default
+      - wg_easy_metrics
+
+secrets:
+  wg_easy_metrics_password:
+    file: ./secrets/wg_easy_metrics_password
+
+networks:
+  wg_easy_metrics:
+    external: true
+    name: wg-easy-sentinel-metrics

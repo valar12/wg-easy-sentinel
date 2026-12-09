@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Add an opt-in, non-root image and Compose deployment that uses authenticated wg-easy JSON metrics without access to the Docker socket.
+- Parse each peer snapshot in one pass and pass it through a file to support large peer sets.
+- Filter friendly-name metadata inside wg-easy and keep Pushover credentials out of curl arguments.
+- Publish automated stable container images only from the default branch.
 - Keep the existing server-only Bash/Docker polling model and Pushover integration.
 - Replace cron and generated environment files with a direct polling loop.
 - Increase the default handshake inactivity threshold from 120 to 180 seconds; explicit overrides remain supported.
