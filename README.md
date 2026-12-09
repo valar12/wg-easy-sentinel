@@ -14,7 +14,9 @@ cd wg-easy-sentinel
 (umask 077 && cp .env.example .env)
 ```
 
-The quick start uses Docker socket access. Configure the wg-easy container name and Pushover credentials in `.env`, or use the [mounted-secret setup](#configuration) to keep credentials out of the container environment.
+This setup uses [Docker socket access](#security). Configure the wg-easy container name and Pushover credentials in `.env`, or use the [mounted-secret setup](#configuration) to keep credentials out of the container environment.
+
+To use a prebuilt image, follow the [GitHub Container Registry instructions](#github-container-registry-image) after creating and configuring `.env`. To run without granting Sentinel Docker access, use the [metrics setup](#run-without-the-docker-socket).
 
 ```sh
 docker compose up -d --build
@@ -68,13 +70,25 @@ Use this deployment when your wg-easy instance provides authenticated JSON metri
 
 Use the same file list for maintenance commands. To roll back, stop the metrics watcher and restart the original deployment using its original data directory and Compose options.
 
-## Upgrading an existing installation
+## GitHub Container Registry image
 
-The default inactivity threshold changes from **120 to 180 seconds**. Set `TIMEOUT_THRESHOLD=120` explicitly if you need the previous behavior.
+The default Compose configuration builds locally. To use the published Docker-mode image, create `compose.ghcr.yaml`:
 
-The default host data path remains `/srv/Appdata/wg-easy-sentinel`, preserving an existing installation's state automatically. If you used a different directory, set `SENTINEL_DATA_DIR` to that directory before starting. Stop the old service, back up the data directory, retain your environment settings, then rebuild and start the new version.
+```yaml
+services:
+  wg-easy-sentinel:
+    image: ghcr.io/valar12/wg-easy-sentinel:latest
+    pull_policy: always
+```
 
-The previous `connected:...` / `handshake:...` state format is migrated to JSON at the same path, `/app/data/.wg_easy_sentinel_state`. Preserve a backup if you may need to roll back: the old version cannot read the new JSON format. Legacy state is interpreted for the configured `WG_INTERFACE`.
+Then run:
+
+```sh
+docker compose -f docker-compose.yml -f compose.ghcr.yaml pull
+docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build
+```
+
+This preserves the existing data bind mount and environment configuration. For a deployment that mounts Docker's socket, prefer an image digest you have reviewed, using `ghcr.io/valar12/wg-easy-sentinel@sha256:<digest>` in the override. Record the digest before upgrading so you can roll back to the same image. Private packages require `docker login ghcr.io` with package read access. [Pulling by digest](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pull-by-digest)
 
 ## Configuration
 
@@ -130,6 +144,12 @@ secrets:
 
 Leave the direct token and user key empty when using secret files. Restrict access to the secret files and state directory.
 
+## Security
+
+The default deployment uses Docker's socket to query wg-easy. **Socket access grants broad control over the host**, including when the mount is read-only or the process uses the Docker group. Use the [metrics deployment](#run-without-the-docker-socket) to remove that access. [Docker Engine security](https://docs.docker.com/engine/security/)
+
+Compose uses a read-only root filesystem, drops all Linux capabilities, and gives the service writable temporary storage and a dedicated state volume. Keep the host state directory private and grant write access only to the identity that runs Sentinel. State contains peer public keys, names, and notification text. Redact that data and any credentials before sharing diagnostics.
+
 ## How it runs
 
 The container starts a Bash polling loop directly. There is no cron daemon or generated environment script. Each cycle reads the selected interface's latest handshakes, obtains friendly names from wg-easy's configuration where possible, and saves peer state and pending notifications atomically before attempting delivery. Request processing time adds to the configured polling delay. Log timestamps always use UTC in ISO 8601 format.
@@ -141,6 +161,22 @@ The container starts a Bash polling loop directly. There is no cron daemon or ge
 - State persists across restarts. On a fresh installation, currently active peers can generate initial notifications.
 
 Idle peers may become inactive even while their tunnel remains enabled. Pick a threshold suitable for your traffic and keepalive settings. Shorter polling intervals improve detection latency but do not create explicit WireGuard connection events.
+
+## Commands and health
+
+Run these commands inside the Sentinel container. To display help from the host, run `docker compose run --rm wg-easy-sentinel --help` with your deployment’s Compose options. Stop the watcher before running a one-off check against the same state.
+
+```sh
+/app/wg-easy-sentinel.sh --watch         # Poll continuously.
+/app/wg-easy-sentinel.sh --once          # Perform one cycle.
+/app/wg-easy-sentinel.sh --healthcheck   # Check the last successful observation.
+/app/wg-easy-sentinel.sh --retry-failed  # Requeue blocked notifications and exit.
+/app/wg-easy-sentinel.sh --help
+```
+
+The container healthcheck detects stale or missing successful observations. A healthy monitor does not guarantee notification delivery; inspect logs for queued, blocked, or failed requests. Resolve storage or observation-source errors to restore normal monitoring. Compose restart policy restarts exited processes. An unhealthy status by itself does not restart the container.
+
+`--once` exits nonzero if its snapshot fails, an attempted notification fails, or blocked notifications remain. Notifications waiting for their retry time do not by themselves make the check fail. `--watch` logs unsuccessful checks and continues with the next cycle.
 
 ## Notification delivery
 
@@ -168,27 +204,13 @@ docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build wg-ea
 
 If your local build uses an override such as `compose.override.yaml` for secrets, include it in the `-f` list whenever you specify the Compose files explicitly.
 
-## Commands and health
+## Upgrading an existing installation
 
-Run these commands inside the Sentinel container. To display help from the host, run `docker compose run --rm wg-easy-sentinel --help` with your deployment’s Compose options. Stop the watcher before running a one-off check against the same state.
+The default inactivity threshold changes from **120 to 180 seconds**. Set `TIMEOUT_THRESHOLD=120` explicitly if you need the previous behavior.
 
-```sh
-/app/wg-easy-sentinel.sh --watch         # Poll continuously.
-/app/wg-easy-sentinel.sh --once          # Perform one cycle.
-/app/wg-easy-sentinel.sh --healthcheck   # Check the last successful observation.
-/app/wg-easy-sentinel.sh --retry-failed  # Requeue blocked notifications and exit.
-/app/wg-easy-sentinel.sh --help
-```
+The default host data path remains `/srv/Appdata/wg-easy-sentinel`, preserving an existing installation's state automatically. If you used a different directory, set `SENTINEL_DATA_DIR` to that directory before starting. Stop the old service, back up the data directory, retain your environment settings, then rebuild and start the new version.
 
-The container healthcheck detects stale or missing successful observations. A healthy monitor does not guarantee notification delivery; inspect logs for queued, blocked, or failed requests. Resolve storage or observation-source errors to restore normal monitoring. Compose restart policy restarts exited processes. An unhealthy status by itself does not restart the container.
-
-`--once` exits nonzero if its snapshot fails, an attempted notification fails, or blocked notifications remain. Notifications waiting for their retry time do not by themselves make the check fail. `--watch` logs unsuccessful checks and continues with the next cycle.
-
-## Security
-
-The default deployment uses Docker's socket to query wg-easy. **Socket access grants broad control over the host**, including when the mount is read-only or the process uses the Docker group. Use the [metrics deployment](#run-without-the-docker-socket) to remove that access. [Docker Engine security](https://docs.docker.com/engine/security/)
-
-Compose uses a read-only root filesystem, drops all Linux capabilities, and gives the service writable temporary storage and a dedicated state volume. Keep the host state directory private and grant write access only to the identity that runs Sentinel. State contains peer public keys, names, and notification text. Redact that data and any credentials before sharing diagnostics.
+The previous `connected:...` / `handshake:...` state format is migrated to JSON at the same path, `/app/data/.wg_easy_sentinel_state`. Preserve a backup if you may need to roll back: the old version cannot read the new JSON format. Legacy state is interpreted for the configured `WG_INTERFACE`.
 
 ## Development
 
@@ -202,27 +224,9 @@ docker compose build
 
 CI checks shell syntax, ShellCheck, regression tests, and the container build. Linux CI is authoritative for the supported runtime. Git Bash can run the mocked tests on Windows, but the locking test is skipped when `flock` is unavailable. Shell scripts use LF line endings so Windows checkouts do not change their executable format.
 
-### GitHub Container Registry image
+### Automated image publishing
 
 CI publishes `ghcr.io/valar12/wg-easy-sentinel:latest` and `:sha-<full-commit>` for `linux/amd64` and `linux/arm64` after successful tests on a push or manual workflow run on `main`. GitHub Actions authenticates with its built-in `GITHUB_TOKEN`.
-
-The default Compose configuration builds locally. To use the published Docker-mode image, create `compose.ghcr.yaml`:
-
-```yaml
-services:
-  wg-easy-sentinel:
-    image: ghcr.io/valar12/wg-easy-sentinel:latest
-    pull_policy: always
-```
-
-Then run:
-
-```sh
-docker compose -f docker-compose.yml -f compose.ghcr.yaml pull
-docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build
-```
-
-This preserves the existing data bind mount and environment configuration. For a deployment that mounts Docker's socket, prefer an image digest you have reviewed, using `ghcr.io/valar12/wg-easy-sentinel@sha256:<digest>` in the override. Record the digest before upgrading so you can roll back to the same image. Private packages require `docker login ghcr.io` with package read access. [Pulling by digest](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pull-by-digest)
 
 ### Manual versioned release
 
