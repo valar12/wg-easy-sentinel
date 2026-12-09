@@ -35,7 +35,7 @@ case "$*" in
     [[ ${MOCK_DOCKER_FAIL:-} != handshakes ]] || exit 1
     cat "$MOCK_DIR/handshakes"
     ;;
-  *'cat '*'.conf'*)
+  *'cat '*'.conf'*|*'awk '*'.conf'*)
     [[ ${MOCK_DOCKER_FAIL:-} != config ]] || exit 1
     cat "$MOCK_DIR/config"
     ;;
@@ -51,18 +51,45 @@ MOCK
 cat > "$TEST_ROOT/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-jq -cn --args '$ARGS.positional' -- "$@" >> "$MOCK_DIR/curl.calls"
-body_file= headers_file= write_format=
+args=("$@")
+expanded_args=()
+body_file= headers_file= write_format= request=curl
 while (($#)); do
   case "$1" in
-    --output|-o) body_file=$2; shift 2 ;;
-    --dump-header|-D) headers_file=$2; shift 2 ;;
-    --write-out|-w) write_format=$2; shift 2 ;;
-    *) shift ;;
+    --output|-o) body_file=$2 ;;
+    --dump-header|-D) headers_file=$2 ;;
+    --write-out|-w) write_format=$2 ;;
+    --data-urlencode)
+      case $2 in
+        token@*|user@*)
+          # Expand only synthetic test credentials and retain the original argv separately.
+          expanded_args+=("$1" "${2%%@*}=$(< "${2#*@}")")
+          shift 2
+          continue
+          ;;
+      esac
+      ;;
+    --header|-H)
+      if [[ $2 == @* ]]; then
+        expanded_args+=("$1" "$(< "${2#@}")")
+        shift 2
+        continue
+      fi
+      ;;
+    */metrics/json) request=metrics ;;
   esac
+  expanded_args+=("$1")
+  shift
 done
-status=${MOCK_HTTP_STATUS:-200}
-body=${MOCK_HTTP_BODY:-'{"status":1,"request":"mock-request"}'}
+jq -cn --args '$ARGS.positional' -- "${args[@]}" >> "$MOCK_DIR/$request.args"
+jq -cn --args '$ARGS.positional' -- "${expanded_args[@]}" >> "$MOCK_DIR/$request.calls"
+if [[ $request == metrics ]]; then
+  status=${MOCK_METRICS_STATUS:-200}
+  body=${MOCK_METRICS_BODY-}
+else
+  status=${MOCK_HTTP_STATUS:-200}
+  body=${MOCK_HTTP_BODY:-'{"status":1,"request":"mock-request"}'}
+fi
 if [[ -n "$headers_file" ]]; then
   printf 'HTTP/1.1 %s Mock\r\nX-Limit-App-Reset: %s\r\n\r\n' "$status" "${MOCK_QUOTA_RESET:-0}" > "$headers_file"
 fi
@@ -149,6 +176,34 @@ test_malformed_snapshot() {
   check_fails --once
   cmp "$STATE_FILE" "$MOCK_DIR/before"
   assert_calls 1
+}
+test_duplicate_handshakes() {
+  printf '%s %s\n' "$PEER" "$(date +%s)" > "$MOCK_DIR/handshakes"
+  check_ok --once
+  cp "$STATE_FILE" "$MOCK_DIR/before"
+  printf '%s\t%s\n' "$PEER" "$(date +%s)" >> "$MOCK_DIR/handshakes"
+  check_fails --once
+  cmp "$STATE_FILE" "$MOCK_DIR/before"
+  assert_calls 1
+}
+test_large_snapshot() {
+  export DRY_RUN=true
+  local count=2000 now
+  now=$(date +%s)
+  awk -v count="$count" -v now="$now" '
+    BEGIN { for (i = 1; i <= count; i++) printf "%043d=\t%s\n", i, now }
+  ' > "$MOCK_DIR/handshakes"
+  awk -v count="$count" '
+    BEGIN {
+      for (i = 1; i <= count; i++) {
+        printf "# Client: Synthetic peer %d (mock-id)\n[Peer]\nPublicKey = %043d=\n", i, i
+      }
+    }
+  ' > "$MOCK_DIR/config"
+  check_ok --once
+  assert_json '(.peers | length == 2000) and all(.peers[]; .active) and
+    ([.peers[].name] | index("Synthetic peer 2000") != null) and (.pending | length == 0)'
+  assert_calls 0
 }
 test_retry_survives_restart() {
   active_peer
@@ -284,7 +339,67 @@ test_secret_files() {
   check_ok --once
   jq -e '.[0] | index("token=before$(printf INJECTED)after") != null' -s "$MOCK_DIR/curl.calls" >/dev/null
   jq -e '.[0] | index("user=user\"with\\literal") != null' -s "$MOCK_DIR/curl.calls" >/dev/null
-  ! grep -q 'before\|user"with' "$MOCK_DIR/stderr"
+  jq -se '.[0] | .[0] == "--disable" and any(.[]; startswith("token@")) and any(.[]; startswith("user@")) and
+    all(.[]; (startswith("token=") or startswith("user=")) | not)' "$MOCK_DIR/curl.args" >/dev/null
+  if grep -Fq -f "$PUSHOVER_APP_TOKEN_FILE" -f "$PUSHOVER_USER_KEY_FILE" "$MOCK_DIR/stderr"; then
+    fail 'Credential contents leaked to curl arguments or logs'
+  fi
+}
+test_metrics_snapshot() {
+  export MOCK_NOW=1700000000 WG_METRICS_URL=https://vpn.test/metrics/json
+  export WG_METRICS_TOKEN_FILE="$MOCK_DIR/metrics-token"
+  printf 'test-metrics-token\n' > "$WG_METRICS_TOKEN_FILE"
+  MOCK_METRICS_BODY=$(jq -cn --arg key "$PEER" '{
+    wireguard_configured_peers: 3,
+    clients: [
+      {name:"Metrics peer",enabled:true,publicKey:$key,latestHandshakeAt:"2023-11-14T22:13:20.123Z"},
+      {name:"Disabled peer",enabled:false,publicKey:"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",latestHandshakeAt:"2023-11-14T22:13:20.123Z"},
+      {name:"Never connected",enabled:true,publicKey:"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",latestHandshakeAt:null}
+    ]
+  }')
+  export MOCK_METRICS_BODY
+
+  check_ok --once
+  assert_json '(.pending | length) == 0 and (.peers | length) == 2 and
+    .peers["'"$PEER"'"] == {name:"Metrics peer",active:true,last_handshake:1700000000} and
+    any(.peers[]; .name == "Never connected" and .active == false and .last_handshake == 0)'
+  assert_calls 1
+  jq -se 'length == 1 and (.[0] | .[0] == "--disable" and any(.[]; startswith("@")))' "$MOCK_DIR/metrics.args" >/dev/null
+  jq -se '.[0] | index("Authorization: Bearer test-metrics-token") != null' "$MOCK_DIR/metrics.calls" >/dev/null
+  jq -se '.[0] | any(.[]; contains("Metrics peer"))' "$MOCK_DIR/curl.calls" >/dev/null
+  [[ ! -e $MOCK_DIR/docker.calls ]] || fail 'Metrics mode accessed Docker'
+  if grep -q 'test-metrics-token' "$MOCK_DIR/metrics.args" "$MOCK_DIR/curl.args" "$MOCK_DIR/stderr"; then
+    fail 'Metrics credential leaked to curl arguments or logs'
+  fi
+
+  cp "$STATE_FILE" "$MOCK_DIR/before"
+  export MOCK_METRICS_BODY='{"wireguard_configured_peers":0,"clients":'
+  check_fails --once
+  cmp "$STATE_FILE" "$MOCK_DIR/before"
+  export MOCK_METRICS_BODY='{"wireguard_configured_peers":0,"clients":[]}' MOCK_METRICS_STATUS=503
+  check_fails --once
+  cmp "$STATE_FILE" "$MOCK_DIR/before"
+  assert_calls 1
+
+  export WG_METRICS_URL=https://different-vpn.test/metrics/json MOCK_METRICS_STATUS=200
+  check_fails --once
+  cmp "$STATE_FILE" "$MOCK_DIR/before"
+  jq -se 'length == 3' "$MOCK_DIR/metrics.calls" >/dev/null
+}
+test_metrics_http_requires_opt_in() {
+  export WG_METRICS_URL=http://vpn.test/metrics/json
+  export WG_METRICS_TOKEN_FILE="$MOCK_DIR/metrics-token"
+  printf 'test-metrics-token\n' > "$WG_METRICS_TOKEN_FILE"
+  export MOCK_METRICS_BODY='{"wireguard_configured_peers":0,"clients":[]}'
+  check_fails --once
+  [[ ! -e $MOCK_DIR/metrics.calls ]] || fail 'HTTP metrics request was sent without opt-in'
+
+  export WG_METRICS_ALLOW_HTTP=true
+  check_ok --once
+  assert_json '(.peers | length) == 0 and .last_success > 0'
+  [[ ! -e $MOCK_DIR/docker.calls ]] || fail 'Metrics mode accessed Docker'
+  jq -se 'length == 1 and (.[0] | index("http://vpn.test/metrics/json") != null)' "$MOCK_DIR/metrics.calls" >/dev/null
+  assert_calls 0
 }
 test_missing_credentials() {
   active_peer
@@ -418,9 +533,11 @@ test_watch_secret_files() {
   test_watch_shutdown
 }
 
-tests=(first_connection empty_snapshot failed_snapshot delivery_during_observer_failure malformed_snapshot retry_survives_restart
+tests=(first_connection empty_snapshot failed_snapshot delivery_during_observer_failure malformed_snapshot duplicate_handshakes large_snapshot
+  retry_survives_restart
   bad_success_body non_json_response network_failure authentication_failure quota_backoff per_peer_ordering unique_transition_ids
   legacy_migration missing_names small_clock_skew invalid_future_timestamp secret_files missing_credentials
+  metrics_snapshot metrics_http_requires_opt_in
   dry_run dry_run_preserves_pending http_timeouts storage_failure corrupt_state invalid_pending_counters multiple_state_documents
   invalid_settings healthcheck lock_contention watch_shutdown watch_secret_files)
 if (($#)); then tests=("$@"); fi
@@ -433,7 +550,8 @@ for name in "${tests[@]}"; do
   mkdir "$TEST_ROOT/$name"
   # Run each case in its own Bash process so errexit stays active inside test functions.
   if bash -euo pipefail -c '
-    unset PUSHOVER_APP_TOKEN_FILE PUSHOVER_USER_KEY_FILE MOCK_DOCKER_FAIL MOCK_HTTP_STATUS MOCK_HTTP_BODY MOCK_QUOTA_RESET MOCK_CURL_EXIT MOCK_NOW
+    unset PUSHOVER_APP_TOKEN_FILE PUSHOVER_USER_KEY_FILE WG_METRICS_URL WG_METRICS_TOKEN_FILE WG_METRICS_ALLOW_HTTP
+    unset MOCK_DOCKER_FAIL MOCK_HTTP_STATUS MOCK_HTTP_BODY MOCK_QUOTA_RESET MOCK_CURL_EXIT MOCK_NOW MOCK_METRICS_BODY MOCK_METRICS_STATUS
     export MOCK_DIR="$TEST_ROOT/$2" STATE_FILE="$TEST_ROOT/$2/state" LOCK_FILE="$TEST_ROOT/$2/lock"
     : > "$MOCK_DIR/handshakes"
     printf "# Client: Test Peer (test-id)\n[Peer]\nPublicKey = %s\n" "$PEER" > "$MOCK_DIR/config"
