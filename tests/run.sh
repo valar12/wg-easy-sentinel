@@ -194,13 +194,28 @@ test_authentication_failure() {
   assert_json '(.pending | length) == 0'
 }
 test_quota_backoff() {
+  export MOCK_NOW
+  MOCK_NOW=$("$REAL_DATE" +%s)
   active_peer
+  printf 'BBBB\t%s\n' "$MOCK_NOW" >> "$MOCK_DIR/handshakes"
   export MOCK_HTTP_STATUS=429 MOCK_HTTP_BODY='{"status":0}'
-  export MOCK_QUOTA_RESET=$(( $(date +%s) + 7200 ))
+  export MOCK_QUOTA_RESET=$((MOCK_NOW + 60))
   check_fails --once
-  assert_json '.pending[0].next_attempt >= '"$MOCK_QUOTA_RESET"
-  check_ok --once
+  assert_json '(.pending | length) == 2 and .quota_reset == '"$MOCK_QUOTA_RESET"
   assert_calls 1
+
+  # A later cycle observes a new peer but makes no requests before quota resets.
+  MOCK_NOW=$((MOCK_NOW + 30))
+  printf 'CCCC\t%s\n' "$MOCK_NOW" >> "$MOCK_DIR/handshakes"
+  check_ok --once
+  assert_json '.peers.CCCC.active and (.pending | length) == 3'
+  assert_calls 1
+
+  MOCK_NOW=$MOCK_QUOTA_RESET
+  export MOCK_HTTP_STATUS=200 MOCK_HTTP_BODY='{"status":1}'
+  check_ok --once
+  assert_json '(.pending | length) == 0'
+  assert_calls 4
 }
 test_per_peer_ordering() {
   active_peer
@@ -356,12 +371,13 @@ test_healthcheck() {
 }
 test_lock_contention() {
   if [[ $HAS_FLOCK != true ]]; then printf '  SKIP kernel locking unavailable on this host\n'; return 77; fi
+  unset LOCK_FILE
   active_peer
   (
     flock -x 9
     printf 'ready\n' > "$MOCK_DIR/lock.ready"
     sleep 5
-  ) 9> "$LOCK_FILE" &
+  ) 9> "${STATE_FILE}.lock" &
   local holder=$!
   for ((attempt=0; attempt<50; attempt++)); do [[ ! -f "$MOCK_DIR/lock.ready" ]] || break; sleep 0.02; done
   check_fails --once
